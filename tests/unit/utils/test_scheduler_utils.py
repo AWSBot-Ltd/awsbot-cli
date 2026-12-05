@@ -398,3 +398,73 @@ def test_tag_schedule_instance(ec2_client, asg_client):
         "Instances"
     ][0]["Tags"]
     assert {"Key": "Schedule", "Value": "office-hours"} in tags
+
+
+# --- scale mode (ScheduleCapacity tag) ---
+
+
+def _scale_asg(asg_client, name="ecs-capacity", min_size=1, max_size=4, capacity="1"):
+    asg_client.create_launch_configuration(
+        LaunchConfigurationName=f"lc-{name}",
+        ImageId="ami-12345678",
+        InstanceType="t3.micro",
+    )
+    asg_client.create_auto_scaling_group(
+        AutoScalingGroupName=name,
+        LaunchConfigurationName=f"lc-{name}",
+        MinSize=min_size,
+        MaxSize=max_size,
+        DesiredCapacity=min_size,
+        AvailabilityZones=["us-east-1a"],
+        Tags=[
+            {"Key": "Schedule", "Value": "office-hours", "PropagateAtLaunch": False},
+            {"Key": "ScheduleCapacity", "Value": capacity, "PropagateAtLaunch": False},
+        ],
+    )
+
+
+def _asg(asg_client, name="ecs-capacity"):
+    return asg_client.describe_auto_scaling_groups(AutoScalingGroupNames=[name])[
+        "AutoScalingGroups"
+    ][0]
+
+
+def test_scale_mode_stop_scales_to_zero_without_suspending(ec2_client, asg_client):
+    _scale_asg(asg_client)
+    resources = discover_resources(ec2_client, asg_client, "office-hours")
+
+    rows = apply_action(ec2_client, asg_client, "stop", resources, dry_run=False)
+
+    assert rows[0]["status"] == "Scaled to 0"
+    asg = _asg(asg_client)
+    assert (asg["MinSize"], asg["DesiredCapacity"], asg["MaxSize"]) == (0, 0, 4)
+    assert asg["SuspendedProcesses"] == []
+
+
+def test_scale_mode_start_scales_to_capacity_and_resumes(ec2_client, asg_client):
+    _scale_asg(asg_client, min_size=0, max_size=0, capacity="2")
+    asg_client.suspend_processes(
+        AutoScalingGroupName="ecs-capacity", ScalingProcesses=["Terminate"]
+    )
+    resources = discover_resources(ec2_client, asg_client, "office-hours")
+
+    rows = apply_action(ec2_client, asg_client, "start", resources, dry_run=False)
+
+    assert rows[0]["status"] == "Scaled to 2"
+    asg = _asg(asg_client)
+    assert (asg["MinSize"], asg["DesiredCapacity"], asg["MaxSize"]) == (
+        2,
+        2,
+        2,
+    )  # MaxSize raised to fit
+    assert asg["SuspendedProcesses"] == []
+
+
+def test_scale_mode_dry_run_changes_nothing(ec2_client, asg_client):
+    _scale_asg(asg_client)
+    resources = discover_resources(ec2_client, asg_client, "office-hours")
+
+    rows = apply_action(ec2_client, asg_client, "stop", resources, dry_run=True)
+
+    assert rows[0]["status"] == "Would stop"
+    assert _asg(asg_client)["DesiredCapacity"] == 1
