@@ -8,6 +8,8 @@ from .logger import get_logger
 logger = get_logger(__name__)
 
 SCHEDULE_TAG_KEY = "Schedule"
+# On an ASG, opts into scale mode: stop = scale to 0, start = scale to "<min>[-<max>]" instances
+CAPACITY_TAG_KEY = "ScheduleCapacity"
 EB_ENV_TAG_KEY = "elasticbeanstalk:environment-name"
 
 _DAY_CODES = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]
@@ -87,6 +89,7 @@ def discover_resources(
                 {
                     "AutoScalingGroupName": asg["AutoScalingGroupName"],
                     "InstanceIds": [i["InstanceId"] for i in asg.get("Instances", [])],
+                    "MaxSize": asg.get("MaxSize", 0),
                     "Tags": tags,
                 }
             )
@@ -202,9 +205,12 @@ def apply_action(
                 {"resource_id": name, "type": "asg", "action": action, "status": status}
             )
             continue
+        capacity = asg.get("Tags", {}).get(CAPACITY_TAG_KEY)
         try:
             if dry_run:
                 status = f"Would {action}"
+            elif capacity is not None:
+                status = _scale_asg(asg_client, asg, action, capacity)
             elif action == "stop":
                 asg_client.suspend_processes(
                     AutoScalingGroupName=name, ScalingProcesses=_SUSPEND_PROCESSES
@@ -220,7 +226,7 @@ def apply_action(
                     )
                 asg_client.resume_processes(AutoScalingGroupName=name)
                 status = "Started"
-        except ClientError as e:
+        except (ClientError, ValueError) as e:
             logger.error(f"Error {action}ing ASG {name}: {e}")
             status = f"Error: {e}"
 
@@ -256,6 +262,38 @@ def apply_action(
         rows.extend(_apply_db_action(rds_client, action, db_instances, dry_run))
 
     return rows
+
+
+def _parse_capacity(value: str) -> tuple[int, int]:
+    """ScheduleCapacity tag value "<min>" or "<min>-<max>" -> (min, max)."""
+    low, _, high = value.partition("-")
+    low, high = int(low), int(high or low)
+    if not 0 <= low <= high:
+        raise ValueError(f"bad ScheduleCapacity {value!r}")
+    return low, high
+
+
+def _scale_asg(asg_client, asg: dict, action: str, capacity: str) -> str:
+    """
+    Scale mode (ASG tagged ScheduleCapacity=<min>[-<max>]), for ASGs whose instances are disposable
+    (e.g. ECS capacity): stop sets min/desired/max to 0, start sets min/desired to <min> and max to
+    <max>. Max goes to 0 too, or ECS managed scaling launches instances for the pending tasks.
+    Stopping instances instead doesn't work there: the ASG replaces stopped instances, and
+    suspending Terminate blocks scale-in and deletion.
+    """
+    name = asg["AutoScalingGroupName"]
+    low, high = _parse_capacity(capacity)
+    if action == "stop":
+        asg_client.update_auto_scaling_group(
+            AutoScalingGroupName=name, MinSize=0, DesiredCapacity=0, MaxSize=0
+        )
+        return "Scaled to 0"
+    # undo any suspension left by the stop/start mode
+    asg_client.resume_processes(AutoScalingGroupName=name)
+    asg_client.update_auto_scaling_group(
+        AutoScalingGroupName=name, MinSize=low, DesiredCapacity=low, MaxSize=high
+    )
+    return f"Scaled to {low} (max {high})"
 
 
 def _apply_db_action(
@@ -305,7 +343,7 @@ def _wait_for_db_instances_available(
     max) timeout -- ~8 min for the DB, leaving the remainder for the
     EC2/ASG starts that follow. Bump both together if either changes.
     """
-    if dry_run:
+    if dry_run or not db_instances:
         return
     waiter = rds_client.get_waiter("db_instance_available")
     for db in db_instances:

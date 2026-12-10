@@ -40,6 +40,7 @@ Resources:
                 - autoscaling:DescribeAutoScalingGroups
                 - autoscaling:SuspendProcesses
                 - autoscaling:ResumeProcesses
+                - autoscaling:UpdateAutoScalingGroup   # scale mode (ScheduleCapacity tag)
               Resource: '*'
             - Effect: Allow
               Action:
@@ -112,10 +113,12 @@ Resources:
       Name: !Sub 'awsbot-scheduler-${ScheduleName}-override'
       DocumentType: Automation
       DocumentFormat: YAML
+      # Content changes update the named document in place (replacement fails on a fixed name)
+      UpdateMethod: NewVersion
       Content:
         Fn::Sub: |
           schemaVersion: '0.3'
-          description: "Manually start or stop the '${ScheduleName}' scheduled instances/ASGs."
+          description: "Manually start or stop the '${ScheduleName}' scheduled instances/ASGs. Returns at once; a start takes about 10 minutes (databases first). Results: the function's logs."
           parameters:
             Action:
               type: String
@@ -128,7 +131,8 @@ Resources:
               action: aws:invokeLambdaFunction
               inputs:
                 FunctionName: '${SchedulerFunction}'
-                InvocationType: RequestResponse
+                # Async: a start waits for the databases (up to ~8 min), past this step's 5-minute limit
+                InvocationType: Event
                 InputPayload:
                   schedule: '${ScheduleName}'
                   action: '{{ Action }}'
