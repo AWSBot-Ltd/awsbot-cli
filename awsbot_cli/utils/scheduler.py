@@ -8,7 +8,7 @@ from .logger import get_logger
 logger = get_logger(__name__)
 
 SCHEDULE_TAG_KEY = "Schedule"
-# On an ASG, opts into scale mode: stop = scale to 0, start = scale to this many instances
+# On an ASG, opts into scale mode: stop = scale to 0, start = scale to "<min>[-<max>]" instances
 CAPACITY_TAG_KEY = "ScheduleCapacity"
 EB_ENV_TAG_KEY = "elasticbeanstalk:environment-name"
 
@@ -210,7 +210,7 @@ def apply_action(
             if dry_run:
                 status = f"Would {action}"
             elif capacity is not None:
-                status = _scale_asg(asg_client, asg, action, int(capacity))
+                status = _scale_asg(asg_client, asg, action, capacity)
             elif action == "stop":
                 asg_client.suspend_processes(
                     AutoScalingGroupName=name, ScalingProcesses=_SUSPEND_PROCESSES
@@ -226,7 +226,7 @@ def apply_action(
                     )
                 asg_client.resume_processes(AutoScalingGroupName=name)
                 status = "Started"
-        except ClientError as e:
+        except (ClientError, ValueError) as e:
             logger.error(f"Error {action}ing ASG {name}: {e}")
             status = f"Error: {e}"
 
@@ -264,28 +264,36 @@ def apply_action(
     return rows
 
 
-def _scale_asg(asg_client, asg: dict, action: str, capacity: int) -> str:
+def _parse_capacity(value: str) -> tuple[int, int]:
+    """ScheduleCapacity tag value "<min>" or "<min>-<max>" -> (min, max)."""
+    low, _, high = value.partition("-")
+    low, high = int(low), int(high or low)
+    if not 0 <= low <= high:
+        raise ValueError(f"bad ScheduleCapacity {value!r}")
+    return low, high
+
+
+def _scale_asg(asg_client, asg: dict, action: str, capacity: str) -> str:
     """
-    Scale mode (ASG tagged ScheduleCapacity=<n>), for ASGs whose instances are disposable (e.g. ECS
-    capacity): stop terminates them (min/desired 0), start launches n new ones. Stopping instances
-    instead doesn't work there: the ASG replaces stopped instances, and suspending Terminate blocks
-    scale-in and deletion.
+    Scale mode (ASG tagged ScheduleCapacity=<min>[-<max>]), for ASGs whose instances are disposable
+    (e.g. ECS capacity): stop sets min/desired/max to 0, start sets min/desired to <min> and max to
+    <max>. Max goes to 0 too, or ECS managed scaling launches instances for the pending tasks.
+    Stopping instances instead doesn't work there: the ASG replaces stopped instances, and
+    suspending Terminate blocks scale-in and deletion.
     """
     name = asg["AutoScalingGroupName"]
+    low, high = _parse_capacity(capacity)
     if action == "stop":
         asg_client.update_auto_scaling_group(
-            AutoScalingGroupName=name, MinSize=0, DesiredCapacity=0
+            AutoScalingGroupName=name, MinSize=0, DesiredCapacity=0, MaxSize=0
         )
         return "Scaled to 0"
     # undo any suspension left by the stop/start mode
     asg_client.resume_processes(AutoScalingGroupName=name)
     asg_client.update_auto_scaling_group(
-        AutoScalingGroupName=name,
-        MinSize=capacity,
-        DesiredCapacity=capacity,
-        MaxSize=max(capacity, asg.get("MaxSize", 0)),
+        AutoScalingGroupName=name, MinSize=low, DesiredCapacity=low, MaxSize=high
     )
-    return f"Scaled to {capacity}"
+    return f"Scaled to {low} (max {high})"
 
 
 def _apply_db_action(
